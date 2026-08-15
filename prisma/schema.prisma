@@ -1,0 +1,288 @@
+// Inlife booking system — data model.
+//
+// SQLite is used so the project runs with no external services. Prisma does not
+// support native enums or Json columns on SQLite, so those fields are stored as
+// String and constrained in the application layer (see src/lib/enums.ts). Every
+// such field is documented with its allowed values, which keeps the swap to
+// Postgres a one-line provider change.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String  @id @default(cuid())
+  email        String  @unique
+  passwordHash String
+  fullName     String
+  phone        String?
+  /// UserRole: ADMIN | AGENT | CUSTOMER
+  role         String
+  isActive     Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  agentProfile    AgentProfile?
+  customerProfile CustomerProfile?
+
+  appointmentsAsCustomer Appointment[]      @relation("CustomerAppointments")
+  applicationsAsCustomer Application[]      @relation("CustomerApplications")
+  createdAppointments    Appointment[]      @relation("AppointmentCreatedBy")
+  applicationEvents      ApplicationEvent[] @relation("ApplicationEventActor")
+
+  @@index([role])
+}
+
+model AgentProfile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  licenseNumber String  @unique
+  title         String  @default("Insurance Agent")
+  bio           String?
+  /// IANA timezone, e.g. "Asia/Manila". Availability rules are expressed in it.
+  timezone      String  @default("Asia/Manila")
+
+  /// Default consultation length in minutes.
+  slotDurationMinutes Int @default(45)
+  /// Gap enforced before and after every appointment, in minutes.
+  bufferMinutes       Int @default(15)
+  /// Earliest a client may book, in hours from now.
+  minNoticeHours      Int @default(12)
+  /// Furthest a client may book, in days from today.
+  maxAdvanceDays      Int @default(60)
+  /// Cap on confirmed appointments per calendar day. 0 disables the cap.
+  dailyBookingLimit   Int @default(0)
+
+  acceptsNewClients Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  availabilityRules AvailabilityRule[]
+  timeOff           TimeOff[]
+  appointments      Appointment[]
+  applications      Application[]
+  products          AgentProduct[]
+}
+
+model CustomerProfile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dateOfBirth  DateTime?
+  address      String?
+  city         String?
+  postalCode   String?
+  /// Free-text note surfaced to the agent before a consultation.
+  notes        String?
+  /// How the customer prefers to be contacted: EMAIL | PHONE | SMS
+  contactPref  String    @default("EMAIL")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Products
+// ---------------------------------------------------------------------------
+
+model Product {
+  id          String  @id @default(cuid())
+  code        String  @unique
+  name        String
+  /// ProductCategory: LIFE | HEALTH | ACCIDENT | EDUCATION | RETIREMENT | INVESTMENT
+  category    String
+  description String
+  isActive    Boolean @default(true)
+
+  /// Consultation length override for this product, in minutes. Null = use the agent default.
+  consultationMinutes Int?
+  minCoverageAmount   Int  @default(0)
+  maxCoverageAmount   Int  @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  agents       AgentProduct[]
+  appointments Appointment[]
+  applications Application[]
+}
+
+/// Which agents are licensed to sell which products.
+model AgentProduct {
+  agentId   String
+  agent     AgentProfile @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([agentId, productId])
+  @@index([productId])
+}
+
+// ---------------------------------------------------------------------------
+// Availability
+// ---------------------------------------------------------------------------
+
+/// A recurring weekly working window, expressed in the agent's own timezone.
+model AvailabilityRule {
+  id      String       @id @default(cuid())
+  agentId String
+  agent   AgentProfile @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  /// 0 = Sunday ... 6 = Saturday.
+  weekday     Int
+  /// Minutes from local midnight. 540 = 09:00.
+  startMinute Int
+  /// Minutes from local midnight, exclusive. 1020 = 17:00.
+  endMinute   Int
+
+  createdAt DateTime @default(now())
+
+  @@index([agentId, weekday])
+}
+
+/// An absolute block of time the agent is unavailable (leave, training, holiday).
+model TimeOff {
+  id      String       @id @default(cuid())
+  agentId String
+  agent   AgentProfile @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  startAt DateTime
+  endAt   DateTime
+  reason  String?
+
+  createdAt DateTime @default(now())
+
+  @@index([agentId, startAt])
+}
+
+// ---------------------------------------------------------------------------
+// Appointments
+// ---------------------------------------------------------------------------
+
+model Appointment {
+  id        String @id @default(cuid())
+  /// Human-facing booking code, e.g. "APT-7Q4M2K".
+  reference String @unique
+
+  agentId String
+  agent   AgentProfile @relation(fields: [agentId], references: [id])
+
+  customerId String
+  customer   User   @relation("CustomerAppointments", fields: [customerId], references: [id])
+
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id])
+
+  startAt DateTime
+  endAt   DateTime
+
+  /// AppointmentMode: IN_PERSON | VIDEO | PHONE
+  mode     String @default("VIDEO")
+  /// AppointmentStatus: PENDING | CONFIRMED | COMPLETED | CANCELLED | NO_SHOW
+  status   String @default("PENDING")
+
+  /// Where to meet, or the video link. Free text.
+  location      String?
+  customerNotes String?
+  agentNotes    String?
+
+  cancelledAt     DateTime?
+  cancelledReason String?
+  /// ISO timestamp of the previous start, set when the appointment was moved.
+  /// Rescheduling updates in place so the client's reference code stays valid.
+  rescheduledFrom String?
+
+  createdById String?
+  createdBy   User?   @relation("AppointmentCreatedBy", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  application Application?
+
+  @@index([agentId, startAt])
+  @@index([customerId, startAt])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Policy applications
+// ---------------------------------------------------------------------------
+
+model Application {
+  id        String @id @default(cuid())
+  /// Human-facing application code, e.g. "APP-3XR8ND".
+  reference String @unique
+
+  agentId String
+  agent   AgentProfile @relation(fields: [agentId], references: [id])
+
+  customerId String
+  customer   User   @relation("CustomerApplications", fields: [customerId], references: [id])
+
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+
+  /// The consultation this application came out of, if any.
+  appointmentId String?      @unique
+  appointment   Appointment? @relation(fields: [appointmentId], references: [id])
+
+  /// ApplicationStatus: DRAFT | SUBMITTED | UNDER_REVIEW | APPROVED | DECLINED | WITHDRAWN
+  status String @default("DRAFT")
+
+  coverageAmount Int
+  premiumAmount  Int
+  /// PaymentFrequency: MONTHLY | QUARTERLY | SEMI_ANNUAL | ANNUAL
+  frequency      String @default("MONTHLY")
+
+  effectiveDate DateTime?
+  submittedAt   DateTime?
+  decidedAt     DateTime?
+  decisionNotes String?
+
+  /// Beneficiaries and underwriting answers, stored as a JSON string.
+  detailsJson String @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events ApplicationEvent[]
+
+  @@index([agentId, status])
+  @@index([customerId])
+  @@index([status])
+}
+
+/// Append-only audit trail for an application.
+model ApplicationEvent {
+  id            String      @id @default(cuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  fromStatus String?
+  toStatus   String
+  note       String?
+
+  actorId String?
+  actor   User?   @relation("ApplicationEventActor", fields: [actorId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([applicationId, createdAt])
+}
